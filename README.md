@@ -1,5 +1,15 @@
 # go-mvc-assignment
 
+## Go static security scan
+
+The [SAST workflow](.github/workflows/sast.yml) runs the official gosec v2.30.0 action on pull requests. It scans all Go packages in the PR checkout.
+
+In the PR's **Checks** tab, open `gosec` to see the summary and the findings in the job log. Each row shows the rule ID, severity, confidence, file, and line. Use the [gosec rule list](https://github.com/securego/gosec/tree/v2.30.0#available-rules) to interpret the rule ID.
+
+The workflow updates one summary comment on same-repository PRs. Fork and Dependabot PRs use the job summary and log. Findings are advisory. Setup errors, Go analysis errors, and missing or empty scans fail the check.
+
+Triage the baseline before making findings block merges. Start with new `HIGH` severity, `HIGH` confidence findings. Apply that filter after report validation, compare against a reviewed baseline if any matching findings remain, then require the `gosec` check in branch protection.
+
 ## Branch `dockerize`
 - for easy setup, use this branch.
 ```bash

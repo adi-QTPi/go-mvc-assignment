@@ -1,0 +1,114 @@
+name: SAST
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: sast-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gosec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      summary: ${{ steps.report.outputs.summary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a temporary report path
+        id: paths
+        run: |
+          report_dir="$(mktemp -d .gosec-report.XXXXXXXX)"
+          printf 'directory=%s\n' "$report_dir" >> "$GITHUB_OUTPUT"
+      - name: Scan Go source with gosec
+        uses: securego/gosec@4504603eddc5a91a7b7713932d6d1d3792126103 # image v2.30.0
+        env:
+          GOWORK: 'off'
+          GOFLAGS: -mod=readonly
+        with:
+          args: >-
+            -no-fail -fmt=json
+            -out=${{ steps.paths.outputs.directory }}/report.json
+            -log=${{ steps.paths.outputs.directory }}/gosec.log ./...
+      - name: Validate and summarize the report
+        id: report
+        env:
+          REPORT: ${{ steps.paths.outputs.directory }}/report.json
+        run: |
+          summary=$(jq -ce '
+            if ((."Golang errors" | type) != "object") or ((.Issues | type) != "array") then
+              error("invalid gosec report")
+            elif (."Golang errors" | length) > 0 then
+              error("gosec reported Go analysis errors")
+            elif (.Stats.files // 0) < 1 then
+              error("gosec scanned no Go files")
+            else
+              .Issues as $issues | {
+                files: .Stats.files,
+                total: ($issues | length),
+                high: ([$issues[] | select(.severity == "HIGH")] | length),
+                medium: ([$issues[] | select(.severity == "MEDIUM")] | length),
+                low: ([$issues[] | select(.severity == "LOW")] | length)
+              }
+            end
+          ' < "$REPORT")
+
+          jq -r '
+            "## gosec summary\n\nScanned \(.files) Go files. Found \(.total) issues (\(.high) high, \(.medium) medium, \(.low) low).\n\nSee the gosec job log for individual findings."
+          ' <<< "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+          jq -r '
+            .Issues[]
+            | "gosec " + ([.rule_id, .severity, .confidence, (.file | ltrimstr("/github/workspace/")), .line] | @tsv)
+          ' < "$REPORT"
+          printf 'summary=%s\n' "$summary" >> "$GITHUB_OUTPUT"
+
+  pr-comment:
+    needs: gosec
+    if: >-
+      !cancelled() &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the SAST summary comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SCAN_RESULT: ${{ needs.gosec.result }}
+          SCAN_SUMMARY: ${{ needs.gosec.outputs.summary }}
+        with:
+          script: |
+            const pullNumber = context.issue.number;
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
+            if (pull.head.sha !== context.payload.pull_request.head.sha) return;
+
+            const marker = '<!-- foodopia-gosec-summary -->';
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
+            const summary = process.env.SCAN_RESULT === 'success' ? JSON.parse(process.env.SCAN_SUMMARY) : null;
+            const status = summary
+              ? `Scanned ${summary.files} Go files and reported ${summary.total} findings (${summary.high} high, ${summary.medium} medium, ${summary.low} low). Findings are advisory.`
+              : '**Scan failed.** See the workflow run for the error.';
+            const body = `${marker}\n### gosec SAST\n\n${status}\n\n[Open the workflow run](${runUrl})`;
+
+            const issue = { ...context.repo, issue_number: pullNumber };
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const existing = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+
+            if (existing) {
+              if (existing.body !== body) {
+                await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+              }
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
