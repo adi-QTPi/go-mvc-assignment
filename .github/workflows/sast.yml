@@ -38,36 +38,56 @@ jobs:
             -log=${{ steps.paths.outputs.directory }}/gosec.log ./...
       - name: Validate and summarize the report
         id: report
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REPORT: ${{ steps.paths.outputs.directory }}/report.json
-        run: |
-          summary=$(jq -ce '
-            if ((."Golang errors" | type) != "object") or ((.Issues | type) != "array") then
-              error("invalid gosec report")
-            elif (."Golang errors" | length) > 0 then
-              error("gosec reported Go analysis errors")
-            elif (.Stats.files // 0) < 1 then
-              error("gosec scanned no Go files")
-            else
-              .Issues as $issues | {
-                files: .Stats.files,
-                total: ($issues | length),
-                high: ([$issues[] | select(.severity == "HIGH")] | length),
-                medium: ([$issues[] | select(.severity == "MEDIUM")] | length),
-                low: ([$issues[] | select(.severity == "LOW")] | length)
+        with:
+          script: |
+            const { readFileSync } = require('node:fs');
+            let report;
+            try {
+              report = JSON.parse(readFileSync(process.env.REPORT, 'utf8'));
+            } catch {
+              throw new Error('gosec report is missing or invalid');
+            }
+            const analysisErrors = report?.['Golang errors'];
+            const issues = report?.Issues;
+            const files = report?.Stats?.files;
+            if (!analysisErrors || typeof analysisErrors !== 'object' || Array.isArray(analysisErrors) || !Array.isArray(issues)) {
+              throw new Error('Invalid gosec report');
+            }
+            if (Object.keys(analysisErrors).length) throw new Error('gosec reported Go analysis errors');
+            if (!Number.isSafeInteger(files) || files < 1) throw new Error('gosec scanned no Go files');
+
+            const oneLine = value => String(value ?? '').replace(/\p{Cc}/gu, ' ');
+            const escapeHtml = value => value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+            const counts = { HIGH: 0, MEDIUM: 0, LOW: 0 };
+            const rows = [];
+            let tableSize = 0;
+            for (const issue of issues) {
+              const filename = oneLine(issue.file).replace(/^\/github\/workspace\//, '');
+              const fields = [issue.rule_id, issue.severity, issue.confidence, `${filename}:${issue.line}`, issue.details].map(oneLine);
+              core.info(`gosec ${fields.join('\t')}`);
+              if (Object.hasOwn(counts, issue.severity)) counts[issue.severity]++;
+
+              const row = `<tr>${fields.map(value => `<td>${escapeHtml(value)}</td>`).join('')}</tr>`;
+              // Keep the first findings in gosec's severity order within GitHub's comment limit.
+              if (rows.length < 50 && tableSize + row.length <= 40_000) {
+                rows.push(row);
+                tableSize += row.length;
               }
-            end
-          ' < "$REPORT")
+            }
 
-          jq -r '
-            "## gosec summary\n\nScanned \(.files) Go files. Found \(.total) issues (\(.high) high, \(.medium) medium, \(.low) low).\n\nSee the gosec job log for individual findings."
-          ' <<< "$summary" >> "$GITHUB_STEP_SUMMARY"
-
-          jq -r '
-            .Issues[]
-            | "gosec " + ([.rule_id, .severity, .confidence, (.file | ltrimstr("/github/workspace/")), .line] | @tsv)
-          ' < "$REPORT"
-          printf 'summary=%s\n' "$summary" >> "$GITHUB_OUTPUT"
+            const caption = rows.length < issues.length
+              ? `Showing ${rows.length} of ${issues.length} findings. The gosec job log contains the full list.`
+              : '';
+            const headers = '<tr><th>Rule</th><th>Severity</th><th>Confidence</th><th>Location</th><th>Description</th></tr>';
+            const table = rows.length ? `<table>${headers}${rows.join('\n')}</table>` : '';
+            const details = [table, caption].filter(Boolean).join('\n\n');
+            const [high, medium, low] = [counts.HIGH, counts.MEDIUM, counts.LOW];
+            const status = `Scanned ${files} Go files and reported ${issues.length} findings (${high} high, ${medium} medium, ${low} low). Findings are advisory.`;
+            await core.summary.addRaw(`## gosec summary\n\n${status}\n\n${details}`, true).write();
+            core.setOutput('summary', { status, details });
 
   pr-comment:
     needs: gosec
@@ -94,10 +114,11 @@ jobs:
             const marker = '<!-- foodopia-gosec-summary -->';
             const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
             const summary = process.env.SCAN_RESULT === 'success' ? JSON.parse(process.env.SCAN_SUMMARY) : null;
-            const status = summary
-              ? `Scanned ${summary.files} Go files and reported ${summary.total} findings (${summary.high} high, ${summary.medium} medium, ${summary.low} low). Findings are advisory.`
-              : '**Scan failed.** See the workflow run for the error.';
-            const body = `${marker}\n### gosec SAST\n\n${status}\n\n[Open the workflow run](${runUrl})`;
+            const status = summary?.status ?? '**Scan failed.** See the workflow run for the error.';
+            const details = summary?.details
+              ? `\n\n<details>\n<summary>Finding details</summary>\n\n${summary.details}\n\n</details>`
+              : '';
+            const body = `${marker}\n### gosec SAST\n\n${status}${details}\n\n[Open the workflow run](${runUrl})`;
 
             const issue = { ...context.repo, issue_number: pullNumber };
             const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
